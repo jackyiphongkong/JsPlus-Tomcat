@@ -6,7 +6,7 @@
 
 | 功能 | 說明 | 對應類 |
 | --- | --- | --- |
-| **反向代理** | 把 `domain:port` 路由到後端目標；剝除逐跳標頭、可設定轉發與回應標頭；支援各網域的 JS `filter()`（改寫回應）與 `preRequest()`（快取／樁式短攔）掛鈎 | `DomainProxy` |
+| **反向代理** | 把 `domain:port` 路由到後端目標；剝除逐跳標頭、可設定轉發與回應標頭；支援各網域的 JS `filter()`（改寫回應）與 `preRequest()`（快取／樁式短攔，或改寫出站 query／body／標頭）掛鈎 | `DomainProxy` |
 | **各網域基本認證** | 每個 `domain:port` 獨立的認證開關與使用者清單，密碼以 AES 加密、查詢結果快取，連續失敗即鎖定帳號 | `SecurityFilter` |
 | **IP 存取控制** | 每列一條 ALLOW／DENY 規則，按 `domain:port` 生效；支援精確 IP、CIDR 與通配符；`0:0` 為全伺服器預設；允許優先於拒絕 | `IpFilter` |
 | **IP 攻擊防禦** | 批次寫入請求日誌，並以滑動窗口規則自動封禁超標 IP 至 `domain_ip_rule`，到期自動解封 | `IpAttackDefense` |
@@ -147,7 +147,9 @@ DomainMapping.getParams = function () {
 };
 ```
 
-兩個可選掛鈎延伸此流程。`DomainMapping.filter()` 於回應返回前改寫上游內容（兼容 gzip）。`DomainMapping.preRequest()` 於**上游呼叫之前**執行，作為快取／樁式短攔：回傳 `null` 表示請求照常轉發，回傳物件則直接回應、完全不觸及後端：
+兩個可選掛鈎延伸此流程。`DomainMapping.filter()` 於回應返回前改寫上游內容（兼容 gzip）。`DomainMapping.preRequest()` 於**上游呼叫之前**執行，有兩種互斥用途：
+
+**一、短攔** —— 回傳 `null` 表示請求照常轉發，回傳物件則直接回應、完全不觸及後端：
 
 ```js
 DomainMapping.preRequest = function () {
@@ -158,7 +160,25 @@ DomainMapping.preRequest = function () {
 };
 ```
 
-回傳的 Map 可含 `status`（數字，預設 `200`）、`headers`（名稱→值）與 `body`（`string` 或 `byte[]`）。被短攔的請求不會到達上游。可於控制台以 `tomcat.setDomainMapping(domain, port, params)`、`removeDomainMapping`、`queryDomainMapping(s)` 管理映射，修改即時進入代理快取。無映射的 `domain:port` 回應 `502 Domain config not found`。
+回傳的 Map 可含 `status`（數字，預設 `200`）、`headers`（名稱→值）與 `body`（`string` 或 `byte[]`）。被短攔的請求不會到達上游。
+
+**二、出站請求改寫** —— 只帶以下鍵的 Map 不會短攔，請求照樣轉發，但改用下列值取代客戶端原值：
+
+```js
+DomainMapping.preRequest = function () {
+    return {
+        query: 'rw=1',                                  // 取代整條 query string；'' 或 null 表示移除
+        requestBody: 'REWRITTEN-BODY',                  // string 或 byte[]；取代 POST/PUT body
+        requestHeaders: {
+            'X-Rewritten': 'yes',                       // 取代該標頭
+            'User-Agent': 'jsplus',                     // 名稱大小寫不敏感
+            'X-Drop-Me': null                           // null 表示移除該標頭
+        }
+    };
+};
+```
+
+`query`、`requestBody`、`requestHeaders` 三者可選、互相獨立。代理已讀走的客戶端 body 可於掛鈎內以 `TomcatScriptConsole.get().requestBody`（`byte[]`）取得，讓腳本先檢視內容再決定送什麼；`TomcatScriptConsole.get().request` 為原始請求。兩種用途有命名上的不對稱：`body` 是**回應** body，`requestBody` 才是**出站請求** body —— 帶 `status`／`headers`／`body` 的 Map 一律短攔，同時帶改寫鍵會被忽略（記 WARN 日誌）。可於控制台以 `tomcat.setDomainMapping(domain, port, params)`、`removeDomainMapping`、`queryDomainMapping(s)` 管理映射，修改即時進入代理快取。無映射的 `domain:port` 回應 `502 Domain config not found`。
 
 ### 基本認證（`SecurityFilter`）
 

@@ -13,7 +13,20 @@ function DomainMapping(){
    // java.lang.System.out.println("Request: " + TomcatScriptConsole.get().request);
 }
 
+// getParams() is merged over the mapping's own params, so the target returned
+// here wins over the target column. Everything goes to Wikipedia except the
+// /rw loopback: a rewritten request can only be proven on the wire by sending
+// it back into this same Tomcat (plain connector), where preRequest()'s /echo
+// branch reports what the upstream really received.
 DomainMapping.prototype.getTarget = function(){
+    // getParams() also runs outside a request (e.g. a management call), where
+    // the console context is null — fall back to the plain target then.
+    var console = TomcatScriptConsole.get();
+    var request = (console === null || console === undefined) ? null : console.request;
+    if (request !== null && request !== undefined
+            && request.getRequestURI().indexOf('/rw/') === 0) {
+        return "http://127.0.0.1:8080";
+    }
     return "https://zh.wikipedia.org"; 
 }
 
@@ -51,18 +64,37 @@ DomainMapping.getParams = function(){
 
 // ============================================================================
 // preRequest — called on the way out to the backend, before any upstream HTTP
-// request is sent. Use this hook to short-circuit a request with a stub or a
-// cached response:
+// request is sent. The returned map has two mutually exclusive roles:
 //
-//   return null / undefined  → continue normal proxying to the upstream target
-//   return { status:200, headers:{'Content-Type':'text/plain'}, body:'ok' }
-//                            → write this response directly to the client and
-//                              skip the upstream call entirely
+// A) Short-circuit — write a response and skip the upstream call entirely.
+//      return null / undefined  → continue normal proxying to the upstream target
+//      return { status:200, headers:{'Content-Type':'text/plain'}, body:'ok' }
+//                               → write this response directly to the client
 //
-// The example below shows two common patterns:
+// B) Outbound request rewrite — the request is still forwarded, but with the
+//    values below instead of the client's originals. A map carrying only these
+//    keys does not short-circuit:
+//
+//      query          string   replace the whole query string; '' or null drops it
+//      requestBody    string | byte[]   replace the POST/PUT body
+//      requestHeaders object   case-insensitive overrides; a null value removes
+//                              the header, any other value replaces it
+//
+//    Note the asymmetry: `body` means the RESPONSE body (short-circuit), while
+//    `requestBody` means the outbound request body. If a map carries response
+//    keys as well, the response wins and the rewrites are ignored (logged WARN).
+//
+//    The client body already drained by the proxy is exposed as
+//    TomcatScriptConsole.get().requestBody (byte[]) so the hook can inspect it
+//    before deciding what to send.
+//
+// The example below shows four common patterns:
 //   1. Stub: /health always returns "ok" without hitting the backend.
 //   2. Cache: look up a previously stored response in the Java Cache; on a hit
 //             return it; on a miss return null so the request proxies through.
+//   3. Rewrite: /rw/* is rewritten (query + body + headers) and then proxied.
+//   4. Echo: /echo reports what actually arrived, used by the tests to prove
+//            that a rewrite really reached the wire.
 // ============================================================================
 DomainMapping.preRequest = function() {
     var request = TomcatScriptConsole.get().request;
@@ -116,6 +148,46 @@ DomainMapping.preRequest = function() {
             java.lang.System.err.println('[sample.js] /cached cache read failed: ' + e);
         }
         return null;
+    }
+
+    // Pattern 3 — outbound rewrite. Only rewrite keys are returned, so the proxy
+    // forwards the (rewritten) request instead of short-circuiting.
+    if (uri.indexOf('/rw/') === 0) {
+        return {
+            query: 'rw=1&injected=yes',
+            requestBody: 'REWRITTEN-BODY',
+            requestHeaders: {
+                'X-Rewritten': 'yes',
+                'User-Agent': 'jsplus-rewrite-test',
+                'X-Drop-Me': null            // null = remove the header
+            }
+        };
+    }
+
+    // Pattern 4 — loopback echo. The /rw mapping targets this same server, so the
+    // rewritten request comes back here as a fresh request; this branch reports
+    // what the upstream really received. requestBody is the byte[] the proxy
+    // already drained for this hop.
+    if (uri === '/echo') {
+        var received = TomcatScriptConsole.get().requestBody;
+        var receivedText = '';
+        if (received !== null && received !== undefined) {
+            receivedText = new String(received, StandardCharsets.UTF_8);
+        }
+        var echoQuery = (request.getQueryString() === null) ? '' : request.getQueryString();
+        var echoHeader = function(name) {
+            var v = request.getHeader(name);
+            return (v === null) ? '' : v;
+        };
+        return {
+            status: 200,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            body: 'q=' + echoQuery
+                + '|xr=' + echoHeader('X-Rewritten')
+                + '|drop=' + echoHeader('X-Drop-Me')
+                + '|ua=' + echoHeader('User-Agent')
+                + '|body=' + receivedText
+        };
     }
 
     // Pattern 2 — cache lookup. Only cache GET; build a stable cache key from

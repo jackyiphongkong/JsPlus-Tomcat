@@ -58,6 +58,7 @@ import com.killcoding.log.LoggerFactory;
 import org.apache.catalina.connector.ClientAbortException;
 import java.util.HashMap;
 import java.util.IllegalFormatException;
+import java.util.LinkedHashMap;
 import com.killcoding.tool.ConfigProperties;
 import com.killcoding.cache.Cache;
 import com.killcoding.datasource.CacheDriverExecutor;
@@ -368,8 +369,6 @@ public class DomainProxy implements Filter {
 					return;
 				}
 			}
-			HttpRequest.Builder builder = buildForwardRequest(domainCp, request, forwardUrl, bodyBytes);
-
 			if (!"Forward".equalsIgnoreCase(mode) && !"Redirect".equalsIgnoreCase(mode)) {
 				safeSendError(request, response, 502, "No action");
 				return;
@@ -379,11 +378,35 @@ public class DomainProxy implements Filter {
 				response.setHeader("Location", forwardUrl);
 				return;
 			}
-			if ("Forward".equalsIgnoreCase(mode)) {
-				// preRequest hook: cache / stub short-circuit before any upstream call.
-				if (!tryPreRequestShortCircuit(domainCp, request, response, domain, port)) {
-					forwardRequest(domainCp, request, response, builder, domain, port);
+
+			// preRequest hook: it either short-circuits with a stub response, or asks
+			// for the outbound request to be rewritten (query / body / headers). The
+			// rewrites are applied here so buildForwardRequest() below sees the final
+			// values instead of the client's originals.
+			boolean shortCircuited = false;
+			Map<String, String> headerOverride = null;
+			Map<?, ?> hookResult = callPreRequest(domainCp, request, response, domain, port, bodyBytes);
+			if (hookResult != null) {
+				RequestRewrite rewrite = parseRequestRewrite(hookResult);
+				if (hasResponsePayload(hookResult) || rewrite.isEmpty()) {
+					if (!rewrite.isEmpty()) {
+						log.warn("preRequest returned both a response and request rewrites for {} {} - "
+								+ "the response wins, rewrites ignored", domain, request.getRequestURI());
+					}
+					writePreRequestResponse(hookResult, response, domain, request);
+					shortCircuited = true;
+				} else {
+					forwardUrl = applyQueryRewrite(forwardUrl, rewrite);
+					if (rewrite.body != null) {
+						bodyBytes = rewrite.body;
+					}
+					headerOverride = rewrite.headers;
 				}
+			}
+			if (!shortCircuited) {
+				HttpRequest.Builder builder = buildForwardRequest(domainCp, request, forwardUrl, bodyBytes,
+						headerOverride);
+				forwardRequest(domainCp, request, response, builder, domain, port);
 			}
 			long spend = System.currentTimeMillis() - begin;
 			ServerLog.writeWebLog(domain, port, request.getRequestURI(), "response", System.currentTimeMillis(), request.getQueryString(), ServerLog.getHeaders(request), String.format("spend=%s;buferSize=%s;contentType=%s", Long.valueOf(spend), Integer.valueOf(response.getBufferSize()), response.getContentType()),request.getRemoteAddr());
@@ -432,21 +455,30 @@ public class DomainProxy implements Filter {
 
 	/**
 	 * Runs the optional {@code DomainMapping.preRequest()} hook on the way out to
-	 * the backend. The hook returns {@code null} to continue normal proxying, or
-	 * a {@code Map} ({@code {status:int, headers:{name:value}, body:string|byte[]}})
-	 * to short-circuit — the stub / cached response is written directly to the
-	 * client and the upstream HTTP call is skipped.
+	 * the backend.
+	 * <p>
+	 * The hook returns {@code null} to continue normal proxying. A returned
+	 * {@code Map} carries either a stub response — {@code {status:int,
+	 * headers:{name:value}, body:string|byte[]}}, written straight to the client
+	 * with the upstream call skipped — or a set of outbound request rewrites
+	 * ({@code query}, {@code requestBody}, {@code requestHeaders}) applied before
+	 * forwarding. When a map carries both, the response keys win and the rewrites
+	 * are ignored (logged at WARN). Note the asymmetry: {@code body} is the
+	 * <em>response</em> body, {@code requestBody} is the outbound request body.
 	 *
-	 * @return {@code true} when the request was short-circuited (caller must
-	 *         skip {@code forwardRequest}); {@code false} to continue forwarding.
+	 * @param bodyBytes the client body already drained from the request; exposed
+	 *                  to the hook as {@code requestBody} so the script can inspect
+	 *                  (and then replace) the payload
+	 * @return the hook result as a {@code Map}, or {@code null} when the hook is
+	 *         disabled, missing, or returned nothing usable
 	 */
-	private boolean tryPreRequestShortCircuit(ConfigProperties domainCp, HttpServletRequest request,
-			HttpServletResponse response, String domain, String port) throws Exception {
+	private Map<?, ?> callPreRequest(ConfigProperties domainCp, HttpServletRequest request,
+			HttpServletResponse response, String domain, String port, byte[] bodyBytes) throws Exception {
 		if (!domainCp.getBoolean("scriptEnable", true)) {
-			return false;
+			return null;
 		}
 		if (!domainCp.containsKey("scriptFile")) {
-			return false;
+			return null;
 		}
 		// Re-establish console context — applyDomainScript() -> getDomainParams()
 		// already freed() the console, so request/response context is gone.
@@ -454,26 +486,106 @@ public class DomainProxy implements Filter {
 		hookParams.put("request", request);
 		hookParams.put("response", response);
 		hookParams.put("proxy", this);
+		hookParams.put("requestBody", bodyBytes);
 		TomcatScriptConsole.put(hookParams);
 
 		Object result = TomcatScriptConsole.getRequestPreHook(domainCp.getString("scriptFile", null));
 		if (result == null) {
-			return false;
+			return null;
 		}
-		Map<?, ?> resultMap;
 		if (TomcatScriptConsole.getEngineName().equalsIgnoreCase("graalvm.js")) {
 			Object unwrapped = ((org.graalvm.polyglot.Value) result).as(Object.class);
-			if (unwrapped == null) return false;
+			if (unwrapped == null) {
+				return null;
+			}
 			if (!(unwrapped instanceof Map)) {
 				log.warn("preRequest returned non-Map: {}", unwrapped.getClass());
-				return false;
+				return null;
 			}
-			resultMap = (Map<?, ?>) unwrapped;
-		} else {
-			if (!(result instanceof Map)) return false;
-			resultMap = (Map<?, ?>) result;
+			return (Map<?, ?>) unwrapped;
 		}
+		if (!(result instanceof Map)) {
+			log.warn("preRequest returned non-Map: {}", result.getClass());
+			return null;
+		}
+		return (Map<?, ?>) result;
+	}
 
+	/** {@code true} when the hook result carries a stub response (status/headers/body). */
+	private static boolean hasResponsePayload(Map<?, ?> resultMap) {
+		return resultMap.containsKey("status") || resultMap.containsKey("headers")
+				|| resultMap.containsKey("body");
+	}
+
+	/**
+	 * Outbound request rewrites requested by {@code preRequest()}. Every field is
+	 * optional: "unset" means the client value is forwarded untouched.
+	 */
+	private static final class RequestRewrite {
+		/** {@code true} when {@code query} was supplied; an empty/null value drops it. */
+		private boolean hasQuery;
+		private String query;
+		/** Replacement body; {@code null} keeps the client body. */
+		private byte[] body;
+		/** Case-insensitive header overrides; a {@code null} value removes the header. */
+		private Map<String, String> headers;
+
+		private boolean isEmpty() {
+			return !hasQuery && body == null && (headers == null || headers.isEmpty());
+		}
+	}
+
+	/**
+	 * Extracts the outbound rewrites from a {@code preRequest()} result map.
+	 * Unknown keys are ignored so a script can mix rewrites with its own metadata.
+	 */
+	private RequestRewrite parseRequestRewrite(Map<?, ?> resultMap) {
+		RequestRewrite rewrite = new RequestRewrite();
+		if (resultMap.containsKey("query")) {
+			rewrite.hasQuery = true;
+			Object query = resultMap.get("query");
+			rewrite.query = (query == null) ? null : String.valueOf(query);
+		}
+		if (resultMap.containsKey("requestBody")) {
+			Object body = resultMap.get("requestBody");
+			if (body == null) {
+				rewrite.body = new byte[0];
+			} else if (body instanceof byte[]) {
+				rewrite.body = (byte[]) body;
+			} else {
+				rewrite.body = String.valueOf(body).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+			}
+		}
+		Object headersObj = resultMap.get("requestHeaders");
+		if (headersObj instanceof Map) {
+			Map<String, String> overrides = new LinkedHashMap<String, String>();
+			((Map<?, ?>) headersObj).forEach((k, v) -> {
+				if (k != null) {
+					overrides.put(String.valueOf(k).toLowerCase(Locale.ROOT), (v == null) ? null : String.valueOf(v));
+				}
+			});
+			rewrite.headers = overrides;
+		}
+		return rewrite;
+	}
+
+	/** Replaces the query string of {@code forwardUrl}; an empty rewrite drops it. */
+	private static String applyQueryRewrite(String forwardUrl, RequestRewrite rewrite) {
+		if (!rewrite.hasQuery) {
+			return forwardUrl;
+		}
+		int question = forwardUrl.indexOf('?');
+		String base = (question >= 0) ? forwardUrl.substring(0, question) : forwardUrl;
+		String query = (rewrite.query == null) ? "" : rewrite.query.trim();
+		if (query.startsWith("?")) {
+			query = query.substring(1);
+		}
+		return query.isEmpty() ? base : base + "?" + query;
+	}
+
+	/** Writes a {@code preRequest()} stub response (status, headers, body) to the client. */
+	private void writePreRequestResponse(Map<?, ?> resultMap, HttpServletResponse response, String domain,
+			HttpServletRequest request) throws IOException {
 		int status = 200;
 		Object statusObj = resultMap.get("status");
 		if (statusObj instanceof Number) {
@@ -507,7 +619,6 @@ public class DomainProxy implements Filter {
 		log.debug("preRequest short-circuited {} {} -> status={}, body={} bytes",
 				domain, request.getRequestURI(), status,
 				bodyObj == null ? 0 : (bodyObj instanceof byte[] ? ((byte[]) bodyObj).length : String.valueOf(bodyObj).length()));
-		return true;
 	}
 
 	private ConfigProperties resolveDomainConfig(HttpServletRequest request, HttpServletResponse response)
@@ -660,8 +771,19 @@ public class DomainProxy implements Filter {
 		return null;
 	}
 
+	/**
+	 * Builds the outbound request: URL, timeout, body and a copy of the client
+	 * headers minus the hop-by-hop ones.
+	 *
+	 * @param headerOverride case-insensitive header overrides from
+	 *                       {@code preRequest()}; a {@code null} value removes the
+	 *                       header, any other value replaces it. Overridden names
+	 *                       are skipped in the copy loop and applied once at the
+	 *                       end, so a header the client sent twice ends up single
+	 *                       valued.
+	 */
 	private HttpRequest.Builder buildForwardRequest(ConfigProperties domainCp, HttpServletRequest request,
-			String forwardUrl, byte[] bodyBytes) {
+			String forwardUrl, byte[] bodyBytes, Map<String, String> headerOverride) {
 		// Whole-request timeout (connect + waiting for response headers). Configurable
 		// globally (DomainProxy.proxyRequestTimeout) and overridable per domain (requestTimeout).
 		long defaultRequestTimeoutMs = config.getMilliSeconds("DomainProxy.proxyRequestTimeout", 30000L);
@@ -671,7 +793,12 @@ public class DomainProxy implements Filter {
 						? HttpRequest.BodyPublishers.noBody()
 						: HttpRequest.BodyPublishers.ofByteArray(bodyBytes));
 		request.getHeaderNames().asIterator().forEachRemaining(headerName -> {
-			if (REQUEST_HOP_BY_HOP.contains(headerName.toLowerCase(Locale.ROOT))) {
+			String lowerName = headerName.toLowerCase(Locale.ROOT);
+			if (REQUEST_HOP_BY_HOP.contains(lowerName)) {
+				return;
+			}
+			// Overridden names are applied once, after the copy loop.
+			if (headerOverride != null && headerOverride.containsKey(lowerName)) {
 				return;
 			}
 			List<String> values = Collections.list(request.getHeaders(headerName));
@@ -679,6 +806,20 @@ public class DomainProxy implements Filter {
 				builder.header(headerName, v);
 			}
 		});
+		if (headerOverride != null) {
+			headerOverride.forEach((name, value) -> {
+				if (value == null) {
+					return;   // null = drop the header
+				}
+				try {
+					builder.header(name, value);
+				} catch (IllegalArgumentException e) {
+					// The JDK rejects a few restricted names (Host, Connection …);
+					// a bad script value must not fail the whole request.
+					log.warn("preRequest requestHeaders rejected '{}': {}", name, e.getMessage());
+				}
+			});
+		}
 		return builder;
 	}
 

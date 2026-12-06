@@ -6,7 +6,7 @@
 
 | Feature | Description | Class |
 | --- | --- | --- |
-| **Reverse proxy** | Route a `domain:port` to a backend target; hop-by-hop headers stripped, forwarded/upstream headers configurable; per-domain JS `filter()` (response rewrite) and `preRequest()` (cache/stub short-circuit) hooks | `DomainProxy` |
+| **Reverse proxy** | Route a `domain:port` to a backend target; hop-by-hop headers stripped, forwarded/upstream headers configurable; per-domain JS `filter()` (response rewrite) and `preRequest()` (cache/stub short-circuit, or outbound query/body/header rewrite) hooks | `DomainProxy` |
 | **Per-domain Basic Auth** | Auth switch and user list per `domain:port`, AES-encrypted passwords, cached lookups, account lockout after consecutive failures | `SecurityFilter` |
 | **IP access control** | One ALLOW/DENY rule per row per `domain:port`; exact IP, CIDR and wildcard patterns; server-wide `0:0` fallback; allow wins over deny | `IpFilter` |
 | **IP attack defense** | Batched request logging plus sliding-window rules that auto-ban offending IPs into `domain_ip_rule` and lift the ban on expiry | `IpAttackDefense` |
@@ -147,7 +147,9 @@ DomainMapping.getParams = function () {
 };
 ```
 
-Two optional hooks extend the chain. `DomainMapping.filter()` rewrites the upstream response (gzip-aware) before it is returned. `DomainMapping.preRequest()` runs **before** the upstream call and acts as a cache/stub barrier: return `null` to let the request proceed normally, or return an object to answer without touching the backend:
+Two optional hooks extend the chain. `DomainMapping.filter()` rewrites the upstream response (gzip-aware) before it is returned. `DomainMapping.preRequest()` runs **before** the upstream call and has two exclusive roles:
+
+**1. Short-circuit** — return `null` to let the request proceed normally, or return a map to answer without touching the backend:
 
 ```js
 DomainMapping.preRequest = function () {
@@ -158,7 +160,25 @@ DomainMapping.preRequest = function () {
 };
 ```
 
-The returned map takes `status` (number, default `200`), `headers` (name → value) and `body` (`string` or `byte[]`). A short-circuited request never reaches the upstream. Manage mappings from the console with `tomcat.setDomainMapping(domain, port, params)`, `removeDomainMapping` and `queryDomainMapping(s)`; changes reach the proxy cache immediately. A `domain:port` without a mapping answers `502 Domain config not found`.
+The returned map takes `status` (number, default `200`), `headers` (name → value) and `body` (`string` or `byte[]`). A short-circuited request never reaches the upstream.
+
+**2. Outbound request rewrite** — return a map carrying only these keys, and the request is still forwarded, but with the values below instead of the client's originals:
+
+```js
+DomainMapping.preRequest = function () {
+    return {
+        query: 'rw=1',                                  // replaces the whole query string; '' or null drops it
+        requestBody: 'REWRITTEN-BODY',                  // string or byte[]; replaces the POST/PUT body
+        requestHeaders: {
+            'X-Rewritten': 'yes',                       // replaces the header
+            'User-Agent': 'jsplus',                     // case-insensitive
+            'X-Drop-Me': null                           // null removes the header
+        }
+    };
+};
+```
+
+`query` / `requestBody` / `requestHeaders` are optional and independent. The client body drained by the proxy is readable from inside the hook as `TomcatScriptConsole.get().requestBody` (`byte[]`), so the script can inspect the payload before deciding what to send; `TomcatScriptConsole.get().request` is the original request. Note the asymmetry between the two roles: `body` is the **response** body, `requestBody` is the **outbound request** body — a map carrying `status`/`headers`/`body` short-circuits and its rewrite keys are ignored (logged at WARN). Manage mappings from the console with `tomcat.setDomainMapping(domain, port, params)`, `removeDomainMapping` and `queryDomainMapping(s)`; changes reach the proxy cache immediately. A `domain:port` without a mapping answers `502 Domain config not found`.
 
 ### Basic Auth (`SecurityFilter`)
 

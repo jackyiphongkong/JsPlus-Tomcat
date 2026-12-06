@@ -502,7 +502,105 @@ check({
     command: "curl -k -s -o NUL -D - https://127.0.0.1:8443/cached && curl -k -s https://127.0.0.1:8443/cached"
 });
 
-// Case C26 — cleanup: remove the 8443 mapping created in C22.
+// ---------------------------------------------------------------------------
+// preRequest outbound rewrite (query / requestBody / requestHeaders).
+// A preRequest map carrying only rewrite keys must NOT short-circuit: the
+// values replace the client's and the request is still forwarded. The /rw
+// mapping targets this same Tomcat on 8080, and sample.js stubs /echo there to
+// report what the upstream really received — so the assertions below observe
+// the wire, not the script's intent.
+// ---------------------------------------------------------------------------
+
+// Case C26 — uri-scoped 8443/rw mapping whose target is the local 8080 port.
+var rwMapParams = new HashMap();
+rwMapParams.put("target", "http://127.0.0.1:8080");
+rwMapParams.put("scriptEnable", true);
+rwMapParams.put("scriptFile", "sample.js");
+r = callTomcat(function(){ return tomcat.setDomainMapping("127.0.0.1", "8443", "/rw", rwMapParams); });
+check({
+    name: "setDomainMapping 127.0.0.1:8443 uri=/rw -> http://127.0.0.1:8080",
+    ok: isOk(r),
+    detail: msg(r) + dbVerify(function(){ return "SELECT * FROM domain_mapping_param WHERE domain='127.0.0.1' AND port='8443' AND uri='/rw' AND deleted=FALSE"; }),
+    objective: "Create the uri-scoped /rw mapping that loops the rewritten request back into this Tomcat, so the echo stub can report what actually reached the upstream",
+    objectiveZh: "建立 uri=/rw 對應，把改寫後的請求回環到本機 Tomcat，讓 echo 樁回報上游實際收到的內容",
+    command: "tomcat.setDomainMapping(\"127.0.0.1\", \"8443\", \"/rw\", {target: \"http://127.0.0.1:8080\", scriptEnable: true, scriptFile: \"sample.js\"})"
+});
+
+// Case C27 — 8080/echo mapping whose script stubs the response (target unused).
+var echoMapParams = new HashMap();
+echoMapParams.put("target", "https://zh.wikipedia.org");
+echoMapParams.put("scriptEnable", true);
+echoMapParams.put("scriptFile", "sample.js");
+r = callTomcat(function(){ return tomcat.setDomainMapping("127.0.0.1", "8080", "/echo", echoMapParams); });
+check({
+    name: "setDomainMapping 127.0.0.1:8080 uri=/echo (echo stub for the loopback leg)",
+    ok: isOk(r),
+    detail: msg(r) + dbVerify(function(){ return "SELECT * FROM domain_mapping_param WHERE domain='127.0.0.1' AND port='8080' AND uri='/echo' AND deleted=FALSE"; }),
+    objective: "Create the 8080/echo mapping whose sample.js branch answers with the received query/headers/body; its target is never contacted",
+    objectiveZh: "建立 8080/echo 對應，由 sample.js 回報收到的 query/標頭/body，其上游永不連線",
+    command: "tomcat.setDomainMapping(\"127.0.0.1\", \"8080\", \"/echo\", {target: \"https://zh.wikipedia.org\", scriptEnable: true, scriptFile: \"sample.js\"})"
+});
+
+// Case C28 — POST /rw/echo must arrive upstream with the rewritten query, the
+// rewritten body, the replaced User-Agent, the added X-Rewritten and WITHOUT
+// the client's X-Drop-Me header (null = remove).
+// NOTE: the 2s pause lets the IpAttackDefense burst window cool down before the
+// two-hop request (outer + loopback) counts against 127.0.0.1.
+java.lang.Thread.sleep(2000);
+var rwStatus = -1;
+var rwBody = "";
+var rwOk = false;
+try {
+    var rwOut = runCmd(["curl", "-k", "-s", "-X", "POST",
+        "-H", "X-Drop-Me: 1",
+        "-H", "User-Agent: curl-original",
+        "-H", "Content-Type: text/plain",
+        "--data-binary", "ORIGINAL",
+        "https://127.0.0.1:8443/rw/echo?client=1"]);
+    rwBody = String(rwOut).trim();
+    var rwCode = runCmd(["curl", "-k", "-s", "-o", NULL_DEVICE, "-w", "%{http_code}", "-X", "POST",
+        "-H", "X-Drop-Me: 1",
+        "-H", "User-Agent: curl-original",
+        "-H", "Content-Type: text/plain",
+        "--data-binary", "ORIGINAL",
+        "https://127.0.0.1:8443/rw/echo?client=1"]);
+    rwStatus = parseInt(String(rwCode).trim());
+    rwOk = (rwBody === "q=rw=1&injected=yes|xr=yes|drop=|ua=jsplus-rewrite-test|body=REWRITTEN-BODY");
+} catch (e) {
+    print("[WARN] curl /rw/echo failed: " + e);
+}
+check({
+    name: "curl POST https://127.0.0.1:8443/rw/echo (preRequest rewrites query + body + headers)",
+    ok: rwOk,
+    detail: "status=" + rwStatus + " upstreamSaw='" + rwBody + "'",
+    objective: "Verify a rewrite-only preRequest map forwards the request with the replaced query string (?rw=1&injected=yes), body (REWRITTEN-BODY), User-Agent and X-Rewritten header, and with X-Drop-Me removed",
+    objectiveZh: "驗證只含改寫鍵的 preRequest 對應仍會轉發，且上游收到替換後的 query（?rw=1&injected=yes）、body（REWRITTEN-BODY）、User-Agent 與 X-Rewritten，且 X-Drop-Me 已被移除",
+    command: "curl -k -s -X POST -H \"X-Drop-Me: 1\" -H \"User-Agent: curl-original\" -H \"Content-Type: text/plain\" --data-binary ORIGINAL \"https://127.0.0.1:8443/rw/echo?client=1\""
+});
+
+// Case C29 — cleanup: remove the /rw mapping.
+r = callTomcat(function(){ return tomcat.removeDomainMapping("127.0.0.1", "8443", "/rw"); });
+check({
+    name: "removeDomainMapping 127.0.0.1:8443 uri=/rw",
+    ok: isOk(r),
+    detail: msg(r) + dbVerify(function(){ return "SELECT * FROM domain_mapping_param WHERE domain='127.0.0.1' AND port='8443' AND uri='/rw' AND deleted=FALSE"; }),
+    objective: "Remove the loopback /rw mapping created for the rewrite test",
+    objectiveZh: "移除改寫測試所建立的 /rw 回環對應",
+    command: "tomcat.removeDomainMapping(\"127.0.0.1\", \"8443\", \"/rw\")"
+});
+
+// Case C30 — cleanup: remove the /echo mapping.
+r = callTomcat(function(){ return tomcat.removeDomainMapping("127.0.0.1", "8080", "/echo"); });
+check({
+    name: "removeDomainMapping 127.0.0.1:8080 uri=/echo",
+    ok: isOk(r),
+    detail: msg(r) + dbVerify(function(){ return "SELECT * FROM domain_mapping_param WHERE domain='127.0.0.1' AND port='8080' AND uri='/echo' AND deleted=FALSE"; }),
+    objective: "Remove the /echo loopback stub mapping created for the rewrite test",
+    objectiveZh: "移除改寫測試所建立的 /echo 樁對應",
+    command: "tomcat.removeDomainMapping(\"127.0.0.1\", \"8080\", \"/echo\")"
+});
+
+// Case C31 — cleanup: remove the 8443 mapping created in C22.
 r = callTomcat(function(){ return tomcat.removeDomainMapping("127.0.0.1", "8443"); });
 check({
     name: "removeDomainMapping 127.0.0.1:8443 (preRequest cleanup)",
